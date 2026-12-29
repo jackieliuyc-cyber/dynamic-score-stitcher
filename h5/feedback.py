@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
 
+import feedback_media as media
 from feedback_mail import initialize_outbox, load_config, run_mail_worker
 from feedback_region import localize_saved_region, lookup_region
 
@@ -24,6 +25,7 @@ def initialize_feedback(connection):
         'CREATE TABLE IF NOT EXISTS feedback '
         '(id INTEGER PRIMARY KEY, submitted_at TEXT NOT NULL, message TEXT NOT NULL, source_region TEXT)'
     )
+    media.prepare(connection)
 
 
 def prepare_database(database, notify=False):
@@ -43,7 +45,7 @@ def prepare_database(database, notify=False):
                 initialize_outbox(connection)
 
 
-def store_feedback(database, message, notify=False, source_region=None):
+def store_feedback(database, message, notify=False, source_region=None, attachments=()):
     with closing(sqlite3.connect(str(database))) as connection:
         with connection:
             initialize_feedback(connection)
@@ -51,6 +53,8 @@ def store_feedback(database, message, notify=False, source_region=None):
                 'INSERT INTO feedback (submitted_at, message, source_region) VALUES (?, ?, ?)',
                 (datetime.now(timezone.utc).isoformat(timespec='seconds'), message, source_region),
             )
+            if attachments:
+                media.register(connection, cursor.lastrowid, attachments)
             if notify:
                 initialize_outbox(connection)
                 connection.execute('INSERT INTO feedback_mail (feedback_id) VALUES (?)', (cursor.lastrowid,))
@@ -62,46 +66,76 @@ def show_inbox(database):
         return
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
         connection.row_factory = sqlite3.Row
+        has_media = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feedback_media'").fetchone()
         for row in connection.execute('SELECT * FROM feedback ORDER BY id DESC'):
             feedback = dict(row)
             feedback.setdefault('source_region', None)
+            if has_media:
+                feedback['attachments'] = [
+                    dict(path=str(media.media_dir(database) / name), mime=mime, bytes=size)
+                    for name, mime, size in connection.execute(
+                        'SELECT name,mime,size FROM feedback_media WHERE feedback_id=? ORDER BY position',
+                        (row['id'],))]
             print(json.dumps(feedback, ensure_ascii=False))
 
 
 class FeedbackHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        if 'feedback-file' not in getattr(self, 'requestline', ''):
+            super().log_message(fmt, *args)
+
+    def do_GET(self):
+        media.download(self)
+
+    do_HEAD = do_GET
+
     def do_POST(self):
         if self.path != '/api/feedback':
             return self.send_error(404)
         database = getattr(self.server, 'feedback_database', None)
         if database is None:
             return self.reply(503, 'feedback_unavailable')
-        if self.headers.get_content_type() != 'application/json':
-            return self.reply(415, 'json_required')
+        content_type = self.headers.get_content_type()
+        if content_type not in ('application/json', 'application/octet-stream'):
+            return self.reply(415, 'unsupported_type')
         length = self.headers.get('Content-Length', '')
         if not re.fullmatch(r'[0-9]{1,9}', length):
             return self.reply(400, 'invalid_body')
-        if int(length) > MAX_BODY:
-            return self.reply(413, 'too_long')
+        length = int(length)
         try:
-            raw = self.rfile.read(int(length))
-            if len(raw) != int(length):
-                return self.reply(400, 'invalid_body')
-            data = json.loads(raw.decode('utf-8'))
-            message = data.get('message') if isinstance(data, dict) else None
-            if not isinstance(message, str):
-                return self.reply(400, 'invalid_message')
-            message = message.strip()
-            message.encode('utf-8')
-        except (ValueError, OSError):
+            with ExitStack() as resources, ExitStack() as rollback:
+                if content_type == 'application/octet-stream':
+                    if not media.UPLOADS.acquire(blocking=False):
+                        return self.reply(429, 'busy')
+                    resources.callback(media.UPLOADS.release)
+                    self.connection.settimeout(60)
+                    message, attachments = media.read_upload(self.rfile, length, database, rollback)
+                else:
+                    if length > MAX_BODY:
+                        return self.reply(413, 'too_long')
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        return self.reply(400, 'invalid_body')
+                    data = json.loads(raw.decode('utf-8'))
+                    message = data.get('message') if isinstance(data, dict) else None
+                    attachments = ()
+                if not isinstance(message, str):
+                    return self.reply(400, 'invalid_message')
+                message = message.strip()
+                message.encode('utf-8')
+                if not message or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]', message):
+                    return self.reply(400, 'invalid_message')
+                if len(message) > MAX_MESSAGE:
+                    return self.reply(413, 'too_long')
+                store_feedback(database, message, getattr(self.server, 'feedback_mail_enabled', False),
+                               self.source_region(), attachments)
+                rollback.pop_all()
+        except media.UploadError as error:
+            return self.reply(error.status, error.reason)
+        except (ValueError, RecursionError):
             return self.reply(400, 'invalid_body')
-        if not message or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]', message):
-            return self.reply(400, 'invalid_message')
-        if len(message) > MAX_MESSAGE:
-            return self.reply(413, 'too_long')
-        try:
-            store_feedback(database, message, getattr(self.server, 'feedback_mail_enabled', False),
-                           self.source_region())
-        except sqlite3.Error as error:
+        except (OSError, sqlite3.Error) as error:
             self.log_error('Feedback storage failed: %s', type(error).__name__)
             return self.reply(503, 'feedback_unavailable')
         return self.reply(201, 'saved')
@@ -163,6 +197,7 @@ def main():
             server.feedback_region_reader = resources.enter_context(
                 closing(maxminddb.open_database(str(args.geoip_db), maxminddb.MODE_MMAP)))
         prepare_database(args.database, notify=server.feedback_mail_enabled)
+        threading.Thread(target=media.cleanup_worker, args=(args.database, stop), daemon=True).start()
         if mail_config:
             worker = threading.Thread(target=run_mail_worker, args=(args.database, mail_config, stop), daemon=True)
             worker.start()

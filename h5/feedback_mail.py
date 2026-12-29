@@ -7,8 +7,11 @@ import sqlite3
 import ssl
 import time
 from contextlib import closing
+from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
+
+from feedback_media import media_dir
 
 
 def initialize_outbox(connection):
@@ -38,7 +41,7 @@ def load_config(path):
     return config
 
 
-def send_notification(config, feedback):
+def send_notification(config, feedback, attachments=()):
     feedback_id, submitted_at, text, source_region = feedback
     mail = EmailMessage()
     mail['From'] = config['sender']
@@ -50,8 +53,19 @@ def send_notification(config, feedback):
         feedback_id, submitted_at.replace(':', '').replace('+', ''),
         config['sender'].rsplit('@', 1)[1],
     )
+    if attachments and attachments[0][2]:
+        expires = datetime.fromtimestamp(attachments[0][3], timezone(timedelta(hours=8)))
+        text += '\n\n附件下载（北京时间 {} 前有效，请勿转发链接）\n'.format(expires.strftime('%Y-%m-%d %H:%M:%S'))
+        for index, (path, _, token, _, size) in enumerate(attachments, 1):
+            text += '附件 {}（{}，{:.2f} MB）\nhttps://ordinarymuse.cn/score/api/feedback-file?key={}\n'.format(
+                index, path.suffix[1:].upper(), size / 1048576, token)
+        attachments = ()
     mail.set_content('收到一条网站反馈。\n\n编号：{}\n提交时间（UTC）：{}\n来源地区（IP 推测）：{}\n\n{}\n'.format(
         feedback_id, submitted_at, source_region or '未知', text))
+    for index, (path, mime, _, _, _) in enumerate(attachments, 1):
+        main, sub = mime.split('/')
+        mail.add_attachment(path.read_bytes(), maintype=main, subtype=sub,
+                            filename='feedback-{}-{}{}'.format(feedback_id, index, path.suffix))
     context = ssl.create_default_context()
     if config['security'] == 'ssl':
         client = smtplib.SMTP_SSL(config['host'], config['port'], timeout=20, context=context)
@@ -61,6 +75,8 @@ def send_notification(config, feedback):
         if config['security'] == 'starttls':
             client.starttls(context=context)
         client.login(config['username'], config['password'])
+        if attachments:
+            client.sock.settimeout(150)
         client.send_message(mail)
     finally:
         client.close()
@@ -84,7 +100,10 @@ def deliver_next(database, config):
                 (now + 300, row[0]),
             )
         try:
-            send_notification(config, row[:4])
+            attachments = [(media_dir(database) / name, mime, token, expires, size)
+                           for name, mime, token, expires, size in connection.execute(
+                'SELECT name,mime,token,expires,size FROM feedback_media WHERE feedback_id=? ORDER BY position', (row[0],))]
+            send_notification(config, row[:4], attachments)
         except (OSError, smtplib.SMTPException, ValueError) as error:
             # SMTP responses may contain personal data. Store only the error class.
             error_name = type(error).__name__

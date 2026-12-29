@@ -9,15 +9,27 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from feedback import FeedbackHandler, prepare_database
+from wishes import Handler as WishesHandler, prepare as prepare_wishes
 
 ROOT = Path(__file__).resolve().parent / 'dist'
 
-class Handler(FeedbackHandler):
+class Handler(FeedbackHandler, WishesHandler):
     def do_HEAD(self):
+        if self.path.startswith("/api/feedback-file"):
+            return FeedbackHandler.do_HEAD(self)
         self.serve(False)
 
     def do_GET(self):
+        if self.path.startswith("/api/feedback-file"):
+            return FeedbackHandler.do_GET(self)
+        if urllib.parse.urlsplit(self.path).path == "/api/wishes":
+            return WishesHandler.do_GET(self)
         self.serve(True)
+
+    def do_POST(self):
+        if urllib.parse.urlsplit(self.path).path.startswith("/api/wishes"):
+            return WishesHandler.do_POST(self)
+        return FeedbackHandler.do_POST(self)
 
     def serve(self, send_body):
         name = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path).lstrip('/') or 'index.html'
@@ -76,12 +88,16 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=8780)
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--feedback-db', type=Path)
+    parser.add_argument('--wishes-db', type=Path)
     args = parser.parse_args()
     if args.feedback_db is not None:
         prepare_database(args.feedback_db)
+    if args.wishes_db is not None:
+        prepare_wishes(args.wishes_db)
     try:
         server = ThreadingHTTPServer((args.host, args.port), Handler)
         server.feedback_database = args.feedback_db
+        server.database = args.wishes_db
     except OSError as exc:
         raise SystemExit('端口无法使用，请换一个端口：python3 serve.py --port 8781\n' + str(exc))
     print('H5 本机地址：http://127.0.0.1:%d/' % args.port, flush=True)
